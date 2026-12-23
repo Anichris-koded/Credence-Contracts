@@ -1,24 +1,8 @@
 #![no_std]
 #![deny(clippy::float_arithmetic)]
-#![allow(
-    deprecated,
-    unused_imports,
-    unused_variables,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    mismatched_lifetime_syntaxes,
-    clippy::all,
-    clippy::pedantic,
-    clippy::nursery,
-    clippy::cargo,
-    clippy::restriction
-)]
-// Must come AFTER `#![allow(clippy::restriction, ...)]` above: the
-// `clippy::disallowed_macros` lint belongs to the `restriction` group, so
-// a later allow would re-silence it. cargo build --release / WASM build
-// is the only mode where this deny fires (tests
-// stay free to use format!/write! for diagnostics).
+// `clippy::disallowed_macros` belongs to the `restriction` group. It is
+// denied only for non-test builds (cargo build --release / WASM build);
+// tests stay free to use format!/write! for diagnostics.
 #![cfg_attr(not(test), deny(clippy::disallowed_macros))]
 
 use credence_errors::ContractError;
@@ -263,6 +247,19 @@ pub const MAX_DELEGATION_DURATION: u64 = 365 * 24 * 60 * 60;
 /// restores the legacy hard-cliff behaviour (immediate `Expired`
 /// status at `expires_at`, unlimited post-expiry revocation).
 pub const DEFAULT_REVOCATION_GRACE_PERIOD: u64 = 300;
+
+/// Maximum grace period that `set_revocation_grace_period` will accept.
+///
+/// Capped at 7 days (7 × 86 400 s = 604 800 s).  Values above this limit
+/// would allow `delegation_status` to report `InGrace` for weeks, effectively
+/// keeping every expired delegation alive in the grace window indefinitely.
+/// A value of `u64::MAX` would make `expires_at.saturating_add(grace)` wrap
+/// to `u64::MAX` and cause every delegation to stay `InGrace` forever.
+///
+/// The 7-day cap is consistent with common short-lived attestation lifecycles
+/// and leaves room for operational grace without the security risk of an
+/// unbounded window.
+pub const MAX_REVOCATION_GRACE_PERIOD: u64 = 7 * 24 * 60 * 60; // 604_800 seconds
 
 #[contractimpl]
 impl CredenceDelegation {
@@ -714,14 +711,32 @@ impl CredenceDelegation {
     ///
     /// When unset, the default grace window is [DEFAULT_REVOCATION_GRACE_PERIOD]
     /// (`300` seconds / 5 minutes).
+    ///
+    /// # Bounds
+    /// `grace_seconds` must be at most [MAX_REVOCATION_GRACE_PERIOD] (7 days /
+    /// 604 800 s).  Larger values are rejected with
+    /// [`ContractError::ParameterOutOfBounds`] to prevent an unbounded window
+    /// from keeping every expired delegation in `InGrace` status forever.
+    ///
+    /// # Events
+    /// Emits a `grace_period_set` event with `(old_grace, new_grace)` as the
+    /// data so indexers can track when the window changes.
     pub fn set_revocation_grace_period(e: Env, admin: Address, grace_seconds: u64) {
         bump_instance_ttl(&e);
         pausable::require_not_paused(&e);
         admin.require_auth();
         Self::require_admin(&e, &admin);
+        if grace_seconds > MAX_REVOCATION_GRACE_PERIOD {
+            panic_with_error!(&e, ContractError::ParameterOutOfBounds);
+        }
+        let old_grace = Self::revocation_grace_period(&e);
         e.storage()
             .instance()
             .set(&DataKey::RevocationGracePeriod, &grace_seconds);
+        e.events().publish(
+            (Symbol::new(&e, "grace_period_set"), admin),
+            (old_grace, grace_seconds),
+        );
     }
 
     /// Return the configured post-expiry grace window in seconds.
@@ -1103,28 +1118,25 @@ impl CredenceDelegation {
 }
 
 #[cfg(test)]
-// mod test;
-
-// #[cfg(test)]
-// mod test_verifier;
-#[cfg(test)]
 mod test_pausable;
+
+#[cfg(test)]
+mod test_pausable_failure_boundaries;
 
 #[cfg(test)]
 mod test_pause_snapshots;
 
-// #[cfg(test)]
-// mod test_pause_signer_invariant;
-
 #[cfg(test)]
 mod test_proposal_id_derivation;
 
-// #[cfg(test)]
 #[cfg(test)]
 mod test_delegation_ttl;
 
 #[cfg(test)]
 mod test_domain_separation;
+
+#[cfg(test)]
+mod test_domain_boundaries;
 
 #[cfg(test)]
 mod test_pause_proposal_view;
@@ -1143,3 +1155,6 @@ mod test_require_matching_contract_id;
 
 #[cfg(test)]
 mod test_operator_epoch_guard;
+
+#[cfg(test)]
+mod test_boundary_recovery;
